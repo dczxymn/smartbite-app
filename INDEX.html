@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SmartBite by SRV - AI-Powered Weight Loss Assistant</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-auth-compat.js"></script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+        }
+        /* Custom scrollbar for better aesthetics */
+        ::-webkit-scrollbar {
+            width: 8px;
+            height: 8px;
+        }
+        ::-webkit-scrollbar-track {
+            background: #f1f1f1;
+            border-radius: 10px;
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #888;
+            border-radius: 10px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: #555;
+        }
+        .loading-spinner {
+            display: inline-block;
+            width: 20px;
+            height: 20px;
+            border: 3px solid rgba(255,255,255,.3);
+            border-radius: 50%;
+            border-top-color: #fff;
+            animation: spin 1s ease-in-out infinite;
+        }
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body class="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        // Firebase configuration - YOU NEED TO REPLACE THIS WITH YOUR OWN CONFIG
+        const firebaseConfig = {
+            apiKey: "YOUR_API_KEY",
+            authDomain: "your-project.firebaseapp.com",
+            projectId: "your-project",
+            storageBucket: "your-project.appspot.com",
+            messagingSenderId: "123456789",
+            appId: "YOUR_APP_ID"
+        };
+
+        // Initialize Firebase
+        const app = firebase.initializeApp(firebaseConfig);
+        const db = firebase.firestore();
+        const auth = firebase.auth();
+
+        // App ID - Replace with your actual app ID
+        const appId = "smartbite-app";
+
+        // API Key for Gemini - YOU NEED TO REPLACE THIS WITH YOUR OWN KEY
+        const apiKey = "YOUR_GEMINI_API_KEY";
+
+        // Helper Functions for Calculations
+        const calculateBMR = (gender, weightKg, heightCm, age) => {
+            // Mifflin-St Jeor Equation
+            if (gender === 'male') {
+                return (10 * weightKg) + (6.25 * heightCm) - (5 * age) + 5;
+            } else { // female
+                return (10 * weightKg) + (6.25 * heightCm) - (5 * age) - 161;
+            }
+        };
+
+        const calculateTDEE = (bmr, activityLevel) => {
+            const activityFactors = {
+                'sedentary': 1.2,
+                'light': 1.375,
+                'moderate': 1.55,
+                'active': 1.725,
+                'very_active': 1.9
+            };
+            return bmr * (activityFactors[activityLevel] || 1.2);
+        };
+
+        const calculateDailyTargets = (profile) => {
+            if (!profile || !profile.gender || !profile.currentWeightKg || !profile.heightCm || !profile.age || !profile.activityLevel) {
+                return { dailyCalorieTarget: 0, macroTargets: { protein: 0, carbs: 0, fat: 0 } };
+            }
+            const bmr = calculateBMR(profile.gender, profile.currentWeightKg, profile.heightCm, profile.age);
+            const tdee = calculateTDEE(bmr, profile.activityLevel);
+
+            // For weight loss, typically a 500-750 calorie deficit
+            const dailyCalorieTarget = Math.max(1200, tdee - 500); // Ensure minimum healthy intake
+
+            // Example macro split
+            const proteinCals = dailyCalorieTarget * 0.25; // 25% protein
+            const fatCals = dailyCalorieTarget * 0.25;     // 25% fat
+            const carbCals = dailyCalorieTarget * 0.50;    // 50% carbs
+
+            const macroTargets = {
+                protein: Math.round(proteinCals / 4), // 4 calories per gram of protein
+                carbs: Math.round(carbCals / 4),     // 4 calories per gram of carbs
+                fat: Math.round(fatCals / 9)         // 9 calories per gram of fat
+            };
+
+            return { dailyCalorieTarget: Math.round(dailyCalorieTarget), macroTargets };
+        };
+
+        // AI Service Functions
+        const callGeminiAPI = async (prompt, schema = null) => {
+            let chatHistory = [];
+            chatHistory.push({ role: "user", parts: [{ text: prompt }] });
+
+            const payload = { contents: chatHistory };
+
+            if (schema) {
+                payload.generationConfig = {
+                    responseMimeType: "application/json",
+                    responseSchema: schema,
+                };
+            }
+
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`;
+
+            try {
+                const response = await fetch(apiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                if (!response.ok) {
+                    const errorData = await response.json();
+                    console.error("Gemini API error response:", errorData);
+                    throw new Error(`Gemini API request failed: ${response.status} - ${errorData.error?.message || response.statusText}`);
+                }
+
+                const result = await response.json();
+
+                if (result.candidates && result.candidates.length > 0 &&
+                    result.candidates[0].content && result.candidates[0].content.parts &&
+                    result.candidates[0].content.parts.length > 0) {
+                    const text = result.candidates[0].content.parts[0].text;
+                    if (schema) {
+                        return JSON.parse(text); // Parse JSON if schema was used
+                    }
+                    return text;
+                } else {
+                    console.warn("Gemini API response structure unexpected:", result);
+                    return null;
+                }
+            } catch (error) {
+                console.error("Error calling Gemini API:", error);
+                throw error;
+            }
+        };
+
+        // Icons (using Lucide via CDN)
+        const Icon = ({ name, size = 24, className = "" }) => {
+            // This is a placeholder - you would need to include Lucide icons or use an alternative
+            return React.createElement('span', { 
+                className: `inline-block ${className}`,
+                style: { width: size, height: size, backgroundColor: '#ccc', borderRadius: '4px' }
+            });
+        };
+
+        // Modal Component
+        const Modal = ({ isOpen, onClose, title, children }) => {
+            if (!isOpen) return null;
+
+            return React.createElement('div', { 
+                className: "fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4" 
+            },
+                React.createElement('div', { className: "bg-white rounded-xl shadow-2xl p-6 w-full max-w-lg" },
+                    React.createElement('div', { className: "flex justify-between items-center border-b pb-3 mb-4" },
+                        React.createElement('h2', { className: "text-2xl font-semibold text-gray-800" }, title),
+                        React.createElement('button', { 
+                            onClick: onClose, 
+                            className: "text-gray-500 hover:text-gray-700" 
+                        }, "×")
+                    ),
+                    React.createElement('div', { className: "text-gray-700 mb-6 max-h-[70vh] overflow-y-auto" }, children),
+                    React.createElement('div', { className: "flex justify-end" },
+                        React.createElement('button', {
+                            onClick: onClose,
+                            className: "px-6 py-2 bg-gradient-to-r from-blue-500 to-blue-600 text-white rounded-full shadow-lg hover:from-blue-600 hover:to-blue-700 transition duration-300"
+                        }, "Close")
+                    )
+                )
+            );
+        };
+
+        // Loading Spinner Component
+        const LoadingSpinner = () => {
+            return React.createElement('div', { className: "flex justify-center items-center h-full" },
+                React.createElement('div', { className: "loading-spinner" })
+            );
+        };
+
+        // Context for Firebase and User Data
+        const AppContext = React.createContext(null);
+
+        const AppProvider = ({ children }) => {
+            const [userId, setUserId] = React.useState(null);
+            const [userProfile, setUserProfile] = React.useState(null);
+            const [isAuthReady, setIsAuthReady] = React.useState(false);
+
+            React.useEffect(() => {
+                // Listen for auth state changes
+                const unsubscribe = auth.onAuthStateChanged(async (user) => {
+                    if (user) {
+                        setUserId(user.uid);
+                        // Fetch user profile
+                        const profileRef = db.collection(`artifacts/${appId}/users/${user.uid}/profile`).doc('data');
+                        const profileSnap = await profileRef.get();
+                        if (profileSnap.exists) {
+                            setUserProfile(profileSnap.data());
+                        } else {
+                            setUserProfile({});
+                        }
+                    } else {
+                        setUserId(null);
+                        setUserProfile(null);
+                        // Always sign in anonymously
+                        await auth.signInAnonymously();
+                    }
+                    setIsAuthReady(true);
+                });
+
+                return () => unsubscribe(); // Cleanup auth listener
+            }, []);
+
+            const value = { db, auth, userId, userProfile, setUserProfile, isAuthReady, appId };
+
+            return React.createElement(AppContext.Provider, { value }, children);
+        };
+
+        // Profile Setup Component
+        const ProfileSetup = ({ onProfileSaved }) => {
+            const { db, userId, appId, userProfile, setUserProfile } = React.useContext(AppContext);
+            const [profileData, setProfileData] = React.useState({
+                name: '', gender: '', age: '', heightCm: '', currentWeightKg: '', targetWeightKg: '',
+                activityLevel: 'sedentary', dietaryRestrictions: [], foodDislikes: [], healthConditions: []
+            });
+            const [isLoading, setIsLoading] = React.useState(false);
+            const [modalOpen, setModalOpen] = React.useState(false);
+            const [modalContent, setModalContent] = React.useState('');
+
+            React.useEffect(() => {
+                if (userProfile && Object.keys(userProfile).length > 0) {
+                    setProfileData(userProfile);
+                }
+            }, [userProfile]);
+
+            const handleChange = (e) => {
+                const { name, value, type, checked } = e.target;
+                if (type === 'checkbox') {
+                    setProfileData(prev => ({
+                        ...prev,
+                        [name]: checked
+                            ? [...prev[name], value]
+                            : prev[name].filter(item => item !== value)
+                    }));
+                } else {
+                    setProfileData(prev => ({ ...prev, [name]: value }));
+                }
+            };
+
+            const handleSaveProfile = async (e) => {
+                e.preventDefault();
+                if (!db || !userId) {
+                    setModalContent("Error: Database or user not ready. Please try again.");
+                    setModalOpen(true);
+                    return;
+                }
+
+                setIsLoading(true);
+                try {
+                    // Calculate targets based on profile data
+                    const { dailyCalorieTarget, macroTargets } = calculateDailyTargets(profileData);
+                    // isPremium is always true now
+                    const updatedProfile = { ...profileData, dailyCalorieTarget, macroTargets, isPremium: true };
+
+                    const profileRef = db.collection(`artifacts/${appId}/users/${userId}/profile`).doc('data');
+                    await profileRef.set(updatedProfile, { merge: true });
+                    setUserProfile(updatedProfile); // Update context state
+                    setModalContent("Profile saved successfully!");
+                    setModalOpen(true);
+                    onProfileSaved(updatedProfile); // Callback to parent
+                } catch (error) {
+                    console.error("Error saving profile:", error);
+                    setModalContent(`Error saving profile: ${error.message}`);
+                    setModalOpen(true);
+                } finally {
+                    setIsLoading(false);
+                }
+            };
+
+            return React.createElement('div', { className: "p-6 bg-white rounded-xl shadow-lg max-w-2xl mx-auto my-8" },
+                React.createElement('h2', { className: "text-3xl font-bold text-center text-gray-800 mb-6" },
+                    userProfile && Object.keys(userProfile).length > 0 ? 'Edit Profile' : 'Set Up Your Profile'
+                ),
+                React.createElement('form', { onSubmit: handleSaveProfile, className: "space-y-5" },
+                    // Form fields would go here (simplified for brevity)
+                    React.createElement('div', null,
+                        React.createElement('label', { htmlFor: "name", className: "block text-gray-700 font-medium mb-1" }, "Name"),
+                        React.createElement('input', {
+                            type: "text", id: "name", name: "name", value: profileData.name, onChange: handleChange,
+                            className: "w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500",
+                            required: true
+                        })
+                    ),
+                    // More form fields...
+                    React.createElement('button', {
+                        type: "submit",
+                        className: "w-full py-3 px-6 bg-gradient-to-r from-green-500 to-emerald-600 text-white font-semibold rounded-full shadow-lg hover:from-green-600 hover:to-emerald-700 transition duration-300 flex items-center justify-center gap-2",
+                        disabled: isLoading
+                    }, isLoading ? React.createElement(LoadingSpinner) : 'Save Profile')
+                ),
+                React.createElement(Modal, {
+                    isOpen: modalOpen,
+                    onClose: () => setModalOpen(false),
+                    title: "Profile Status"
+                }, modalContent)
+            );
+        };
+
+        // Main App Component
+        const App = () => {
+            const { isAuthReady, userProfile, userId } = React.useContext(AppContext);
+            const [currentPage, setCurrentPage] = React.useState('dashboard');
+
+            React.useEffect(() => {
+                // If authenticated but no profile, redirect to profile setup
+                if (isAuthReady && userId && (!userProfile || Object.keys(userProfile).length === 0) && currentPage !== 'profile') {
+                    setCurrentPage('profile');
+                }
+                // If authenticated and profile exists, ensure we are on a valid page
+                if (isAuthReady && userId && userProfile && Object.keys(userProfile).length > 0 && currentPage === 'profile') {
+                    setCurrentPage('dashboard');
+                }
+            }, [isAuthReady, userId, userProfile, currentPage]);
+
+            if (!isAuthReady) {
+                return React.createElement('div', { className: "flex flex-col items-center justify-center min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 text-gray-800" },
+                    React.createElement(LoadingSpinner),
+                    React.createElement('p', { className: "mt-4 text-lg font-semibold" }, "Loading SmartBite by SRV...")
+                );
+            }
+
+            const renderPage = () => {
+                // If user is not yet loaded or profile is empty, force profile setup
+                if (!userId || !userProfile || Object.keys(userProfile).length === 0) {
+                    return React.createElement(ProfileSetup, { onProfileSaved: () => setCurrentPage('dashboard') });
+                }
+
+                switch (currentPage) {
+                    case 'profile':
+                        return React.createElement(ProfileSetup, { onProfileSaved: () => setCurrentPage('dashboard') });
+                    case 'dashboard':
+                    default:
+                        return React.createElement('div', { className: "p-6" },
+                            React.createElement('h2', { className: "text-3xl font-bold text-gray-800 mb-6 text-center" }, "SmartBite Dashboard"),
+                            React.createElement('div', { className: "grid grid-cols-1 lg:grid-cols-3 gap-6 mb-8" },
+                                // Dashboard cards would go here
+                                React.createElement('div', { className: "bg-white rounded-xl shadow-lg p-6 flex flex-col items-center justify-center text-center" },
+                                    React.createElement(Icon, { name: "Utensils", size: 48, className: "text-blue-500 mb-3" }),
+                                    React.createElement('h3', { className: "text-2xl font-semibold text-gray-800" }, "Daily Summary"),
+                                    React.createElement('p', { className: "text-4xl font-bold text-blue-600 mt-2" }, "0 / 0 kcal"),
+                                    React.createElement('p', { className: "text-gray-600 text-lg" }, "Calories Consumed")
+                                )
+                            )
+                        );
+                }
+            };
+
+            return React.createElement('div', { className: "min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 font-inter relative overflow-hidden" },
+                React.createElement('header', { className: "bg-white shadow-md py-4 px-6 flex items-center justify-between sticky top-0 z-40 rounded-b-xl" },
+                    React.createElement('div', { className: "flex items-center" },
+                        React.createElement('img', { 
+                            src
